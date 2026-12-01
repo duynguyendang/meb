@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"sync"
 
 	"github.com/dgraph-io/badger/v4"
+	"github.com/duynguyendang/meb/utils"
 	"github.com/hashicorp/golang-lru/v2/expirable"
 )
 
@@ -26,6 +28,12 @@ type Encoder struct {
 
 	forwardCache *lruCache[string, uint64]
 	reverseCache *lruCache[uint64, string]
+
+	// createMu serialises the check-then-create phase of GetIDs. Badger's
+	// conflict detection is disabled in the Ingest-Heavy profile, so relying
+	// on it alone would let two concurrent callers mint different IDs for the
+	// same string. Reads (cache / db.View) stay outside the lock.
+	createMu sync.Mutex
 
 	allocator *ShardedAllocator
 	cacheSize int
@@ -60,6 +68,12 @@ func (c *lruCache[K, V]) Len() int {
 	return c.cache.Len()
 }
 
+func (c *lruCache[K, V]) Clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cache.Purge()
+}
+
 func NewEncoder(db *badger.DB, cacheSize int, numShards int) (*Encoder, error) {
 	allocator, err := NewShardedAllocator(db, DefaultBlockSize, numShards)
 	if err != nil {
@@ -84,8 +98,15 @@ func (e *Encoder) GetOrCreateID(s string) (uint64, error) {
 
 	key := makeDictForwardKey(s)
 
-	// Single read-write txn to check-then-act atomically.
-	// BadgerDB conflicts detect concurrent creates of the same string.
+	// Single read-write txn to check-then-act atomically. createMu also covers
+	// the GetIDs create phase: with conflict detection disabled (Ingest-Heavy),
+	// the single-string and bulk paths must not mint different IDs for the
+	// same string. In-txn creation (GetOrCreateIDInTxn) cannot take this lock —
+	// it would have to hold it for the caller's whole transaction — and still
+	// relies on Badger conflict detection.
+	e.createMu.Lock()
+	defer e.createMu.Unlock()
+
 	var id uint64
 	err := e.db.Update(func(txn *badger.Txn) error {
 		item, err := txn.Get(key)
@@ -127,124 +148,170 @@ func (e *Encoder) GetOrCreateID(s string) (uint64, error) {
 	return id, nil
 }
 
+// GetIDs resolves a batch of strings to dictionary IDs, allocating new IDs for
+// strings that are not yet present.
+//
+// Concurrency: the authoritative check-then-create runs in bounded db.Update
+// transactions, serialised by createMu (also taken by GetOrCreateID) so two
+// concurrent callers can never mint different IDs for the same string —
+// including when conflict detection is disabled in the Ingest-Heavy profile.
+// ErrConflict from a writer on another path is retried within the lock; on
+// retry the competitor's committed ID is adopted. (The previous implementation
+// did a db.View followed by a separate WriteBatch, which raced and produced a
+// split-brain dictionary — see TestRegression_GetIDsConcurrent.)
 func (e *Encoder) GetIDs(keys []string) ([]uint64, error) {
 	results := make([]uint64, len(keys))
-
-	type miss struct {
-		index int
-		key   string
-	}
-	var misses []miss
-	var batchLocalMap map[string]uint64
-
-	for i, key := range keys {
-		if id, ok := e.forwardCache.Get(key); ok && id != 0 {
-			results[i] = id
-		} else if batchLocalMap != nil {
-			if id, ok := batchLocalMap[key]; ok {
-				results[i] = id
-			} else {
-				misses = append(misses, miss{index: i, key: key})
-				if batchLocalMap == nil {
-					batchLocalMap = make(map[string]uint64, len(keys)-i)
-				}
-				batchLocalMap[key] = 0
-			}
-		} else {
-			misses = append(misses, miss{index: i, key: key})
-			batchLocalMap = make(map[string]uint64, len(keys)-i)
-			batchLocalMap[key] = 0
-		}
-	}
-
-	if len(misses) == 0 {
+	if len(keys) == 0 {
 		return results, nil
 	}
 
-	var toCreate []miss
-
-	err := e.db.View(func(txn *badger.Txn) error {
-		for _, m := range misses {
-			key := makeDictForwardKey(m.key)
-			item, err := txn.Get(key)
-			if err == badger.ErrKeyNotFound {
-				toCreate = append(toCreate, m)
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if err := item.Value(func(val []byte) error {
-				id := binary.BigEndian.Uint64(val)
-				results[m.index] = id
-				batchLocalMap[m.key] = id
-				return nil
-			}); err != nil {
-				return err
-			}
+	// Deduplicate the input so each distinct string is resolved once.
+	uniqueIndex := make(map[string]int, len(keys))
+	unique := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if _, ok := uniqueIndex[k]; !ok {
+			uniqueIndex[k] = len(unique)
+			unique = append(unique, k)
 		}
-		return nil
-	})
-
-	if err != nil {
-		return nil, err
 	}
 
-	if len(toCreate) > 0 {
-		slog.Debug("dictionary allocating new IDs",
-			"count", len(toCreate),
-		)
+	uniqueIDs := make([]uint64, len(unique))
+	var misses []int
 
-		startID, err := e.allocator.AllocateBatch(uint64(len(toCreate)))
-		if err != nil {
-			return nil, fmt.Errorf("failed to allocate batch: %w", err)
+	// Phase 1: in-memory cache.
+	for i, k := range unique {
+		if id, ok := e.forwardCache.Get(k); ok && id != 0 {
+			uniqueIDs[i] = id
+		} else {
+			misses = append(misses, i)
 		}
+	}
 
-		batch := e.db.NewWriteBatch()
-		defer batch.Cancel()
-
-		for i, m := range toCreate {
-			newID := startID + uint64(i)
-			results[m.index] = newID
-			batchLocalMap[m.key] = newID
-
-			key := makeDictForwardKey(m.key)
-			idBytes := make([]byte, 8)
-			binary.BigEndian.PutUint64(idBytes, newID)
-			if err := batch.Set(key, idBytes); err != nil {
-				return nil, err
+	if len(misses) > 0 {
+		// Phase 2: read existing entries (optimization only — the authoritative
+		// check-then-create happens in Phase 3 under a write transaction).
+		var toCreate []int
+		if err := e.db.View(func(txn *badger.Txn) error {
+			for _, i := range misses {
+				key := makeDictForwardKey(unique[i])
+				item, err := txn.Get(key)
+				if err == badger.ErrKeyNotFound {
+					toCreate = append(toCreate, i)
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				var id uint64
+				if err := item.Value(func(val []byte) error {
+					id = binary.BigEndian.Uint64(val)
+					return nil
+				}); err != nil {
+					return err
+				}
+				uniqueIDs[i] = id
 			}
-
-			reverseKey := makeDictReverseKey(newID)
-			if err := batch.Set(reverseKey, []byte(m.key)); err != nil {
-				return nil, err
-			}
-
-			e.forwardCache.Add(m.key, newID)
-			e.reverseCache.Add(newID, m.key)
-		}
-
-		if err := batch.Flush(); err != nil {
+			return nil
+		}); err != nil {
 			return nil, err
 		}
-	}
 
-	// Cache DB-found misses (toCreate items are already cached above).
-	for _, m := range misses {
-		id := results[m.index]
-		if id != 0 {
-			e.forwardCache.Add(m.key, id)
-			e.reverseCache.Add(id, m.key)
+		if len(toCreate) > 0 {
+			slog.Debug("dictionary allocating new IDs", "count", len(toCreate))
+
+			startID, err := e.allocator.AllocateBatch(uint64(len(toCreate)))
+			if err != nil {
+				return nil, fmt.Errorf("failed to allocate batch: %w", err)
+			}
+
+			// Phase 3: authoritative check-then-create in bounded write
+			// transactions (see createIDsInChunks for why this is chunked).
+			if err := e.createIDsInChunks(unique, toCreate, uniqueIDs, startID); err != nil {
+				return nil, err
+			}
+		}
+
+		// Phase 4: populate caches only after the write transaction committed.
+		for _, i := range misses {
+			if id := uniqueIDs[i]; id != 0 {
+				e.forwardCache.Add(unique[i], id)
+				e.reverseCache.Add(id, unique[i])
+			}
 		}
 	}
 
-	for i, key := range keys {
-		if results[i] == 0 {
-			results[i] = batchLocalMap[key]
-		}
+	for i, k := range keys {
+		results[i] = uniqueIDs[uniqueIndex[k]]
 	}
 
 	return results, nil
+}
+
+const (
+	// createChunkSize bounds the number of strings written in one Badger
+	// transaction. An unbounded db.Update fails with ErrTxnTooBig on large
+	// batches; the old WriteBatch path split itself automatically.
+	createChunkSize  = 1000
+	maxCreateRetries = 16
+)
+
+// createIDsInChunks performs the authoritative check-then-create in bounded
+// write transactions. Each string is independent, so chunking is safe: a
+// string already committed by another writer is adopted, and the remaining
+// slots keep their reserved IDs. createMu is held (with defer) across all
+// chunks so concurrent GetIDs/GetOrCreateID callers cannot split the
+// dictionary, even with Badger conflict detection disabled.
+func (e *Encoder) createIDsInChunks(unique []string, slots []int, ids []uint64, startID uint64) error {
+	e.createMu.Lock()
+	defer e.createMu.Unlock()
+
+	for start := 0; start < len(slots); start += createChunkSize {
+		end := min(start+createChunkSize, len(slots))
+		chunk := slots[start:end]
+		var err error
+		for attempt := 0; attempt < maxCreateRetries; attempt++ {
+			err = e.db.Update(func(txn *badger.Txn) error {
+				for slot, i := range chunk {
+					k := unique[i]
+					key := makeDictForwardKey(k)
+					item, err := txn.Get(key)
+					if err == nil {
+						var id uint64
+						if err := item.Value(func(val []byte) error {
+							id = binary.BigEndian.Uint64(val)
+							return nil
+						}); err != nil {
+							return err
+						}
+						ids[i] = id
+						continue
+					}
+					if err != badger.ErrKeyNotFound {
+						return err
+					}
+
+					newID := startID + uint64(start+slot)
+					idBytes := make([]byte, 8)
+					binary.BigEndian.PutUint64(idBytes, newID)
+					if err := txn.Set(key, idBytes); err != nil {
+						return err
+					}
+					if err := txn.Set(makeDictReverseKey(newID), []byte(k)); err != nil {
+						return err
+					}
+					ids[i] = newID
+				}
+				return nil
+			})
+			if err == nil || !errors.Is(err, badger.ErrConflict) {
+				break
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("failed to create dictionary IDs: %w", err)
+		}
+	}
+	return nil
 }
 
 func (e *Encoder) GetString(id uint64) (string, error) {
@@ -307,33 +374,43 @@ func (e *Encoder) GetID(s string) (uint64, error) {
 	return id, nil
 }
 
+// DeleteID removes a string↔ID mapping atomically. The lookup and the deletes
+// run in a single write transaction so a concurrent re-create cannot interleave
+// between the lookup and the delete.
 func (e *Encoder) DeleteID(s string) error {
-	id, err := e.GetID(s)
-	if err != nil {
-		if err == ErrNotFound {
+	var deletedID uint64
+
+	err := e.db.Update(func(txn *badger.Txn) error {
+		item, err := txn.Get(makeDictForwardKey(s))
+		if err == badger.ErrKeyNotFound {
 			return nil
 		}
-		return err
-	}
-
-	err = e.db.Update(func(txn *badger.Txn) error {
+		if err != nil {
+			return err
+		}
+		var id uint64
+		if err := item.Value(func(val []byte) error {
+			id = binary.BigEndian.Uint64(val)
+			return nil
+		}); err != nil {
+			return err
+		}
 		if err := txn.Delete(makeDictForwardKey(s)); err != nil {
 			return err
 		}
-		return txn.Delete(makeDictReverseKey(id))
+		if err := txn.Delete(makeDictReverseKey(id)); err != nil {
+			return err
+		}
+		deletedID = id
+		return nil
 	})
 	if err != nil {
 		return err
 	}
 
-	e.forwardCache.mu.Lock()
-	e.forwardCache.cache.Remove(s)
-	e.forwardCache.mu.Unlock()
-
-	e.reverseCache.mu.Lock()
-	e.reverseCache.cache.Remove(id)
-	e.reverseCache.mu.Unlock()
-
+	if deletedID != 0 {
+		e.RemoveFromCaches(s, deletedID)
+	}
 	return nil
 }
 
@@ -379,9 +456,10 @@ func (e *Encoder) Reset() error {
 		"reverseCacheLen", e.reverseCache.Len(),
 	)
 
-	// Clear caches by creating new ones with same size estimate
-	e.forwardCache = newLRUCache[string, uint64](e.cacheSize)
-	e.reverseCache = newLRUCache[uint64, string](e.cacheSize)
+	// Clear caches in place under their own locks. Swapping the pointers would
+	// race with concurrent readers (e.g. a GetString running in parallel).
+	e.forwardCache.Clear()
+	e.reverseCache.Clear()
 
 	// Reset allocator
 	if err := e.allocator.Reset(); err != nil {
@@ -426,8 +504,11 @@ func (e *Encoder) GetOrCreateIDInTxn(txn *badger.Txn, s string) (uint64, error) 
 		return 0, err
 	}
 
-	e.forwardCache.Add(s, id)
-	e.reverseCache.Add(id, s)
+	// Do not cache here: txn.Get also returns pending writes from this
+	// uncommitted transaction. Caching such an ID would leave a dangling
+	// string→ID mapping in the LRU if the transaction rolls back. The
+	// StoreTxn post-commit hook (CacheID) or a later non-txn lookup finalises
+	// the cache instead.
 	return id, nil
 }
 
@@ -449,10 +530,23 @@ func (e *Encoder) allocateNewIDInTxn(txn *badger.Txn, s string) (uint64, error) 
 		return 0, err
 	}
 
-	e.forwardCache.Add(s, newID)
-	e.reverseCache.Add(newID, s)
+	// NOTE: deliberately do NOT populate the caches here. This ID belongs to an
+	// uncommitted transaction; if the caller rolls back, a cached mapping would
+	// permanently point at a non-existent dictionary entry. The owning
+	// StoreTxn registers a post-commit hook (CacheID) that finalizes the cache
+	// only after the commit succeeds.
 
 	return newID, nil
+}
+
+// CacheID records a string↔ID mapping in the in-memory caches. It is intended
+// to be called from post-commit hooks, never before a transaction commits.
+func (e *Encoder) CacheID(s string, id uint64) {
+	if id == 0 {
+		return
+	}
+	e.forwardCache.Add(s, id)
+	e.reverseCache.Add(id, s)
 }
 
 // GetIDInTxn gets a dictionary ID within an existing transaction.
@@ -478,7 +572,8 @@ func (e *Encoder) GetIDInTxn(txn *badger.Txn, s string) (uint64, error) {
 		return 0, err
 	}
 
-	e.forwardCache.Add(s, id)
+	// See GetOrCreateIDInTxn: txn.Get can see uncommitted writes, so only a
+	// post-commit hook may populate the cache with this ID.
 	return id, nil
 }
 
@@ -505,7 +600,8 @@ func (e *Encoder) GetStringInTxn(txn *badger.Txn, id uint64) (string, error) {
 		return "", err
 	}
 
-	e.reverseCache.Add(id, s)
+	// txn.Get can return a reverse key written by this uncommitted txn; only a
+	// post-commit hook may cache an ID→string pair (see CacheID).
 	return s, nil
 }
 
@@ -544,30 +640,69 @@ func (e *Encoder) GetStrings(ids []uint64) ([]string, error) {
 		return results, nil
 	}
 
-	// Phase 2: Batch fetch missing IDs from Badger
-	reverseKey := make([]byte, 1+8)
-	reverseKey[0] = dictReversePrefix
-	err := e.db.View(func(txn *badger.Txn) error {
-		for _, m := range missing {
-			binary.BigEndian.PutUint64(reverseKey[1:], m.id)
-			item, err := txn.Get(reverseKey)
-			if err == badger.ErrKeyNotFound {
-				results[m.resultIdx] = "" // missing ID → empty string
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			val, err := item.ValueCopy(nil)
-			if err != nil {
-				return err
-			}
-			results[m.resultIdx] = string(val)
+	// Phase 2: fetch missing IDs from Badger. A cold scan of 1M facts can miss
+	// millions of reverse entries; spread those point lookups over parallel
+	// read transactions. Each worker writes disjoint result indices.
+	workers := 1
+	if len(missing) >= 512 {
+		workers = min(runtime.GOMAXPROCS(0), len(missing)/256)
+		if workers < 1 {
+			workers = 1
 		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
+	}
+
+	fetch := func(entries []missingEntry) error {
+		return e.db.View(func(txn *badger.Txn) error {
+			key := make([]byte, 1+8)
+			key[0] = dictReversePrefix
+			for _, m := range entries {
+				binary.BigEndian.PutUint64(key[1:], m.id)
+				item, err := txn.Get(key)
+				if err == badger.ErrKeyNotFound {
+					results[m.resultIdx] = "" // missing ID → empty string
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				val, err := item.ValueCopy(nil)
+				if err != nil {
+					return err
+				}
+				// ValueCopy returns a fresh immutable allocation, so the string
+				// can safely alias it (saves one copy per resolved ID).
+				results[m.resultIdx] = utils.BytesToStringZeroCopy(val)
+			}
+			return nil
+		})
+	}
+
+	if workers == 1 {
+		if err := fetch(missing); err != nil {
+			return nil, err
+		}
+	} else {
+		errs := make([]error, workers)
+		perWorker := (len(missing) + workers - 1) / workers
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			start := w * perWorker
+			end := min(start+perWorker, len(missing))
+			if start >= end {
+				break
+			}
+			wg.Add(1)
+			go func(start, end, slot int) {
+				defer wg.Done()
+				errs[slot] = fetch(missing[start:end])
+			}(start, end, w)
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	// Phase 3: Populate cache with fetched values

@@ -18,7 +18,9 @@ func (m *MEBStore) SetContent(id uint64, data []byte) error {
 }
 
 func (m *MEBStore) GetContent(id uint64) ([]byte, error) {
-	key := keys.EncodeChunkKey(id)
+	// Content keys are keyed by raw dictionary local ID (0x10 is not
+	// topic-scoped). Vector search returns topic-packed IDs, so normalise here.
+	key := keys.EncodeChunkKey(keys.UnpackLocalID(id))
 
 	var data []byte
 	err := m.withReadTxn(func(txn *badger.Txn) error {
@@ -90,7 +92,7 @@ func (m *MEBStore) addDocumentWithTopic(topicID uint32, docKey string, content [
 
 		// Add vector
 		if len(vec) > 0 {
-			if err := txn.AddVector(id, vec); err != nil {
+			if err := txn.AddVectorWithTopic(topicID, id, vec); err != nil {
 				return fmt.Errorf("failed to add vector: %w", err)
 			}
 		}
@@ -175,7 +177,7 @@ func (m *MEBStore) HasDocument(docKey string) (bool, error) {
 		return true, nil
 	}
 
-	if m.vectors.HasVector(id) {
+	if m.vectors.HasVector(keys.PackID(m.topicID.Load(), keys.UnpackLocalID(id))) {
 		return true, nil
 	}
 

@@ -1,6 +1,8 @@
 package dict
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/dgraph-io/badger/v4"
@@ -173,5 +175,164 @@ func TestGetStrings_MixedMissingAndCached(t *testing.T) {
 	}
 	if results[3] != "" {
 		t.Errorf("results[3] = %q, want empty string for missing ID 8888", results[3])
+	}
+}
+
+// TestGetIDsConcurrentNoConflictDetection covers the Ingest-Heavy profile
+// (DetectConflicts=false): GetIDs must still mint exactly one ID per string.
+func TestGetIDsConcurrentNoConflictDetection(t *testing.T) {
+	opts := badger.DefaultOptions("")
+	opts.InMemory = true
+	opts.DetectConflicts = false
+	db, err := badger.Open(opts)
+	if err != nil {
+		t.Fatalf("failed to open in-memory BadgerDB: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	enc, err := NewEncoder(db, 1000, 4)
+	if err != nil {
+		t.Fatalf("NewEncoder failed: %v", err)
+	}
+
+	const (
+		goroutines = 8
+		rounds     = 32
+		hotKeys    = 4
+		batchSize  = hotKeys + 1
+	)
+	ids := make([][]uint64, goroutines)
+	errs := make([]error, goroutines)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			<-start
+			for round := 0; round < rounds; round++ {
+				batch := make([]string, batchSize)
+				for i := 0; i < hotKeys; i++ {
+					batch[i] = fmt.Sprintf("hot:%d", i)
+				}
+				batch[hotKeys] = fmt.Sprintf("unique:%d:%d", g, round)
+				got, err := enc.GetIDs(batch)
+				if err != nil {
+					errs[g] = err
+					return
+				}
+				ids[g] = append(ids[g], got...)
+			}
+		}(g)
+	}
+	close(start)
+	wg.Wait()
+
+	for g, err := range errs {
+		if err != nil {
+			t.Fatalf("goroutine %d: GetIDs failed: %v", g, err)
+		}
+	}
+
+	for i := 0; i < hotKeys; i++ {
+		want := ids[0][i]
+		for g := range ids {
+			for r := 0; r < rounds; r++ {
+				if got := ids[g][r*batchSize+i]; got != want {
+					t.Fatalf("hot key %d: goroutine %d round %d got id=%d, want %d",
+						i, g, r, got, want)
+				}
+			}
+		}
+	}
+
+	for g := range ids {
+		for r := 0; r < rounds; r++ {
+			key := fmt.Sprintf("unique:%d:%d", g, r)
+			id := ids[g][r*batchSize+hotKeys]
+			got, err := enc.GetString(id)
+			if err != nil || got != key {
+				t.Fatalf("id %d resolves to %q (err=%v), want %q", id, got, err, key)
+			}
+		}
+	}
+}
+
+func TestGetIDsLargeBatch(t *testing.T) {
+	enc := newTestEncoder(t)
+	const n = 100_000
+	keys := make([]string, n)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("bulk:key:%d", i)
+	}
+
+	ids, err := enc.GetIDs(keys)
+	if err != nil {
+		t.Fatalf("GetIDs(%d strings) failed: %v", n, err)
+	}
+	seen := make(map[uint64]struct{}, n)
+	for i, id := range ids {
+		if id == 0 {
+			t.Fatalf("keys[%d]=%q resolved to id=0", i, keys[i])
+		}
+		if _, dup := seen[id]; dup {
+			t.Fatalf("duplicate id %d at index %d", id, i)
+		}
+		seen[id] = struct{}{}
+	}
+	for _, i := range []int{0, n / 2, n - 1} {
+		got, err := enc.GetString(ids[i])
+		if err != nil || got != keys[i] {
+			t.Errorf("GetString(%d) = %q (err=%v), want %q", ids[i], got, err, keys[i])
+		}
+	}
+}
+
+func TestGetOrCreateIDConcurrentWithGetIDs(t *testing.T) {
+	opts := badger.DefaultOptions("")
+	opts.InMemory = true
+	opts.DetectConflicts = false
+	db, err := badger.Open(opts)
+	if err != nil {
+		t.Fatalf("failed to open in-memory BadgerDB: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	enc, err := NewEncoder(db, 1000, 4)
+	if err != nil {
+		t.Fatalf("NewEncoder failed: %v", err)
+	}
+
+	for round := 0; round < 50; round++ {
+		key := fmt.Sprintf("mixed:%d", round)
+		var singleID, bulkID uint64
+		var singleErr, bulkErr error
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			singleID, singleErr = enc.GetOrCreateID(key)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			ids, err := enc.GetIDs([]string{key})
+			bulkErr = err
+			if err == nil {
+				bulkID = ids[0]
+			}
+		}()
+		close(start)
+		wg.Wait()
+
+		if singleErr != nil || bulkErr != nil {
+			t.Fatalf("round %d: GetOrCreateID err=%v, GetIDs err=%v", round, singleErr, bulkErr)
+		}
+		if singleID != bulkID {
+			t.Fatalf("round %d: GetOrCreateID id=%d, GetIDs id=%d (split-brain)", round, singleID, bulkID)
+		}
 	}
 }

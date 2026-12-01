@@ -579,6 +579,28 @@ func (m *MEBStore) Count() uint64 {
 	return m.numFacts.Load()
 }
 
+// decrementFacts subtracts n from the fact counter without underflowing. The
+// counter is only a cached statistic (RecalculateStats can rebuild it), so a
+// saturating decrement is safer than wrapping around to ~2^64 on a transient
+// inconsistency (e.g. cleanup racing with a concurrent delete).
+func (m *MEBStore) decrementFacts(n uint64) {
+	if n == 0 {
+		return
+	}
+	for {
+		cur := m.numFacts.Load()
+		var next uint64
+		if cur <= n {
+			next = 0
+		} else {
+			next = cur - n
+		}
+		if m.numFacts.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
 func (m *MEBStore) RecalculateStats() (uint64, error) {
 	slog.Info("recalculating stats", "currentCount", m.numFacts.Load())
 
@@ -720,8 +742,14 @@ func (m *MEBStore) UnregisterTelemetrySink(sink TelemetrySink) {
 	m.telemetry.Unregister(sink)
 }
 
+// ResolveID maps a store ID back to its string form. It accepts either a raw
+// dictionary local ID or a topic-packed ID (as returned by vector search), since
+// local IDs are globally unique. Inline primitive IDs are decoded directly.
 func (m *MEBStore) ResolveID(id uint64) (string, error) {
-	return m.dict.GetString(id)
+	if keys.IsInline(id) {
+		return fmt.Sprint(decodeInlineID(id)), nil
+	}
+	return m.dict.GetString(keys.UnpackLocalID(id))
 }
 
 const (
@@ -860,7 +888,7 @@ func (m *MEBStore) SetRetention(maxFacts uint64) error {
 
 	// Update fact count to match actual deletions
 	if totalDeleted > 0 {
-		m.numFacts.Add(^uint64(totalDeleted - 1))
+		m.decrementFacts(totalDeleted)
 	}
 
 	m.telemetry.Emit("retention", map[string]any{
@@ -1008,7 +1036,7 @@ func (m *MEBStore) cleanupDeprecatedTriples() int {
 				continue
 			}
 
-			keysToDelete = append(keysToDelete, key)
+			keysToDelete = append(keysToDelete, item.KeyCopy(nil))
 
 			s, p, o := keys.DecodeTripleKey(key)
 			opsKey := keys.EncodeTripleKey(keys.TripleOPSPrefix, s, p, o)
@@ -1047,7 +1075,7 @@ func (m *MEBStore) cleanupDeprecatedTriples() int {
 	}
 
 	if totalDeleted > 0 {
-		m.numFacts.Add(^uint64(totalDeleted - 1))
+		m.decrementFacts(uint64(totalDeleted))
 	}
 
 	return totalDeleted

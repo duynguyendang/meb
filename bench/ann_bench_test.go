@@ -1106,3 +1106,48 @@ func TestRecallWithLatency(t *testing.T) {
 		t.Errorf("recall@10 = %.4f, want >= 0.80", avgRecall)
 	}
 }
+
+// BenchmarkVectorSearchInTopic_20K reports per-vector cost of the topic-aware
+// mmap fast path. The 1M/1s SLA corresponds to a 1000 ns/vector budget.
+func BenchmarkVectorSearchInTopic_20K(b *testing.B) {
+	if testing.Short() {
+		b.Skip("skipping vector benchmark in short mode")
+	}
+	s := setupBenchStore(b, 1536)
+	const n = 20_000
+	const topic = uint32(1)
+	rng := rand.New(rand.NewSource(42))
+	for i := 0; i < n; i++ {
+		vec := make([]float32, 1536)
+		for j := range vec {
+			vec[j] = rng.Float32()*2 - 1
+		}
+		// IDs must be topic-packed for the topic filter in the mmap scan.
+		if err := s.Vectors().Add(keys.PackID(topic, uint64(i+1)), vec); err != nil {
+			b.Fatalf("Add failed: %v", err)
+		}
+	}
+	query := make([]float32, 1536)
+	for j := range query {
+		query[j] = rng.Float32()*2 - 1
+	}
+
+	b.ResetTimer()
+	b.ReportAllocs()
+	total := 0
+	for i := 0; i < b.N; i++ {
+		count := 0
+		for _, err := range s.Vectors().SearchInTopic(context.Background(), topic, query, 10) {
+			if err != nil {
+				b.Fatalf("SearchInTopic failed: %v", err)
+			}
+			count++
+		}
+		total += count
+	}
+	b.StopTimer()
+	if total == 0 {
+		b.Fatal("expected results")
+	}
+	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(n*b.N), "ns/vector")
+}

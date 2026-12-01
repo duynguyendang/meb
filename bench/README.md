@@ -92,3 +92,31 @@ The CLI tool (`go run ./cmd/bench`) produces a JSON report for regression tracki
   ]
 }
 ```
+
+## 1M/1s query budgets (2026-11-30)
+
+Two scaled-down benchmarks report per-unit cost; the 1M/1s SLA is a per-unit
+budget of **1000 ns/fact** and **1000 ns/vector** (measured on 8-core Ryzen
+5900HS, dim=1536):
+
+```bash
+cd meb && go test ./bench -run '^$' -bench 'BenchmarkScanFull_100K$|BenchmarkVectorSearchInTopic_20K' -benchtime=3x -count=3
+```
+
+| Benchmark | Measured | 1M projection | Budget |
+|-----------|----------|---------------|--------|
+| `BenchmarkScanFull_100K` | 772 ns/fact (median of 3) | ~0.77s | ✅ |
+| `BenchmarkScanFull_100K_ColdDict` | 1500 ns/fact (median of 3) | ~1.50s | ❌ see below |
+| `BenchmarkVectorSearchInTopic_20K` | 357 ns/vector (median of 3) | ~0.36s | ✅ |
+
+**Sizing requirement:** the scan budget assumes `Config.LRUCacheSize` is at
+least the number of distinct dictionary strings in the corpus (≈2M for 1M
+facts with mostly unique subjects). With a cold dictionary LRU, scans remain
+~1.5s/1M. Vector search needs all mmap segments resident; otherwise it falls
+back to Badger streaming.
+
+Ingest is **not** part of the query SLA. Known limiter: `appendRevMap` copies
+its slice on every vector add (O(n²)); loading 1M vectors stays slow.
+
+Full run record with environment, raw metric lines and caveats:
+[results/2026-12-01-1m-query-budget.md](results/2026-12-01-1m-query-budget.md).

@@ -33,9 +33,9 @@ type NumericRange struct {
 }
 
 type PredicateFilter struct {
-	Type      PredicateFilterType
-	Value     interface{} // string for regex/contains; float64 for gt/lt/gte/lte; NumericRange for range
-	compiled  *regexp.Regexp
+	Type     PredicateFilterType
+	Value    interface{} // string for regex/contains; float64 for gt/lt/gte/lte; NumericRange for range
+	compiled *regexp.Regexp
 }
 
 // NewPredicateFilter creates a PredicateFilter, pre-compiling regex patterns.
@@ -298,25 +298,42 @@ func decodeInlineID(id uint64) any {
 }
 
 // scanBatchSize bounds the number of scan results buffered before a batched
-// dictionary resolution. 512 results ≈ 12KB of IDs plus resolved strings —
-// negligible even on memory-constrained deployments.
-const scanBatchSize = 512
+// dictionary resolution. Larger chunks amortise map setup and GetStrings calls
+// over more facts; 4096 results ≈ 96KB of IDs — negligible on any deployment.
+const scanBatchSize = 4096
+
+// batchResolver holds scratch buffers reused across chunks of a streaming
+// scan. Without reuse a 1M-record scan allocates thousands of maps for the
+// ID de-dup and the resolved-string lookup.
+type batchResolver struct {
+	idSet    map[uint64]struct{}
+	ids      []uint64
+	resolved map[uint64]string
+}
+
+func (m *MEBStore) resolveFactsBatch(opts *scanOptions, results []scanResult) ([]Fact, error) {
+	return (&batchResolver{}).resolve(m, opts, results)
+}
 
 // resolveFactsBatch resolves a chunk of scan results using a single batched
 // dictionary lookup (GetStrings) instead of a point lookup per fact.
 // Inline-encoded object IDs are decoded without dictionary access.
 // Error semantics match resolveFactStrings: a missing dictionary entry fails
 // the chunk.
-func (m *MEBStore) resolveFactsBatch(opts *scanOptions, results []scanResult) ([]Fact, error) {
+func (br *batchResolver) resolve(m *MEBStore, opts *scanOptions, results []scanResult) ([]Fact, error) {
 	facts := make([]Fact, len(results))
 
-	// Collect unbound IDs needing dictionary resolution.
-	idSet := make(map[uint64]struct{})
-	var ids []uint64
+	// Collect unbound IDs needing dictionary resolution (buffers reused).
+	if br.idSet == nil {
+		br.idSet = make(map[uint64]struct{}, scanBatchSize*3)
+		br.ids = make([]uint64, 0, scanBatchSize*3)
+	}
+	clear(br.idSet)
+	br.ids = br.ids[:0]
 	addID := func(id uint64) {
-		if _, ok := idSet[id]; !ok {
-			idSet[id] = struct{}{}
-			ids = append(ids, id)
+		if _, ok := br.idSet[id]; !ok {
+			br.idSet[id] = struct{}{}
+			br.ids = append(br.ids, id)
 		}
 	}
 	for i := range results {
@@ -333,17 +350,20 @@ func (m *MEBStore) resolveFactsBatch(opts *scanOptions, results []scanResult) ([
 	}
 
 	// Single batched dictionary lookup for the whole chunk.
-	var resolved map[uint64]string
-	if len(ids) > 0 {
-		strs, err := m.dict.GetStrings(ids)
+	clear(br.resolved)
+	if len(br.ids) > 0 {
+		strs, err := m.dict.GetStrings(br.ids)
 		if err != nil {
 			return nil, err
 		}
-		resolved = make(map[uint64]string, len(ids))
-		for i, id := range ids {
-			resolved[id] = strs[i]
+		if br.resolved == nil {
+			br.resolved = make(map[uint64]string, len(br.ids))
+		}
+		for i, id := range br.ids {
+			br.resolved[id] = strs[i]
 		}
 	}
+	resolved := br.resolved
 
 	lookup := func(id uint64, kind string) (string, error) {
 		s := resolved[id]
@@ -408,7 +428,9 @@ func (m *MEBStore) scanImpl(opts *scanOptions, processFn func(*scanResult) (*Fac
 		}
 
 		itOpts := badger.DefaultIteratorOptions
-		itOpts.PrefetchValues = true // Needed for semantic hint pruning (ShouldPruneTriple)
+		// Only prefetch values when semantic-hint pruning actually reads them;
+		// otherwise Badger pays for a value lookup on every key in the scan.
+		itOpts.PrefetchValues = opts.pruneEntityType > 0 || opts.prunePublic
 		it := txn.NewIterator(itOpts)
 		defer it.Close()
 
@@ -491,7 +513,9 @@ func (m *MEBStore) scanImplBatched(opts *scanOptions, processBatchFn func([]scan
 		}
 
 		itOpts := badger.DefaultIteratorOptions
-		itOpts.PrefetchValues = true // Needed for semantic hint pruning (ShouldPruneTriple)
+		// Only prefetch values when semantic-hint pruning actually reads them;
+		// otherwise Badger pays for a value lookup on every key in the scan.
+		itOpts.PrefetchValues = opts.pruneEntityType > 0 || opts.prunePublic
 		it := txn.NewIterator(itOpts)
 		defer it.Close()
 
@@ -581,8 +605,9 @@ func (m *MEBStore) ScanContext(ctx context.Context, s, p, o string) iter.Seq2[Fa
 		}
 	}
 
+	resolver := &batchResolver{}
 	return m.scanImplBatched(opts, func(results []scanResult) ([]Fact, error) {
-		return m.resolveFactsBatch(opts, results)
+		return resolver.resolve(m, opts, results)
 	})
 }
 
@@ -599,8 +624,9 @@ func (m *MEBStore) ScanWithFiltersContext(ctx context.Context, s, p, o string, f
 	}
 	opts.filters = filters
 
+	resolver := &batchResolver{}
 	return m.scanImplBatched(opts, func(results []scanResult) ([]Fact, error) {
-		facts, err := m.resolveFactsBatch(opts, results)
+		facts, err := resolver.resolve(m, opts, results)
 		if err != nil {
 			return nil, err
 		}
@@ -679,8 +705,9 @@ func (m *MEBStore) scanInTopicImpl(ctx context.Context, topicID uint32, s, p, o 
 		topicID:  topicID,
 	}
 
+	resolver := &batchResolver{}
 	return m.scanImplBatched(opts, func(results []scanResult) ([]Fact, error) {
-		facts, err := m.resolveFactsBatch(opts, results)
+		facts, err := resolver.resolve(m, opts, results)
 		if err != nil {
 			return nil, err
 		}
@@ -721,7 +748,8 @@ func (m *MEBStore) ScanWithPruning(ctx context.Context, s, p, o string, entityTy
 	opts.pruneEntityType = entityType
 	opts.prunePublic = wantPublic
 
+	resolver := &batchResolver{}
 	return m.scanImplBatched(opts, func(results []scanResult) ([]Fact, error) {
-		return m.resolveFactsBatch(opts, results)
+		return resolver.resolve(m, opts, results)
 	})
 }

@@ -216,9 +216,11 @@ func (m *MEBStore) GetVectors(ids []uint64) ([]VectorResult, error) {
 		results[i].ID = id
 	}
 
+	topic := m.topicID.Load()
 	err := m.withReadTxn(func(txn *badger.Txn) error {
 		for i, id := range ids {
-			item, err := txn.Get(keys.EncodeVectorFullKey(id))
+			// Vector keys are topic-packed; ids here are raw local IDs.
+			item, err := txn.Get(keys.EncodeVectorFullKey(keys.PackID(topic, keys.UnpackLocalID(id))))
 			if err == badger.ErrKeyNotFound {
 				continue
 			}

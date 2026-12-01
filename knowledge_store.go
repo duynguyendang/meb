@@ -125,17 +125,40 @@ func (m *MEBStore) addFactBatchInternal(facts []Fact) error {
 		}
 	}
 
+	// Count only facts that are genuinely new. txn.Set is an upsert, so without
+	// this check re-adding an existing fact would inflate numFacts (the
+	// transaction path already guards against this — see
+	// addFactBatchInTxnCounted). Deduplicate within the batch as well.
+	var insertCount uint64
+	seen := make(map[string]struct{}, len(fks))
+	if err := m.withReadTxn(func(rtxn *badger.Txn) error {
+		for _, fk := range fks {
+			if _, ok := seen[fk.dedup]; ok {
+				continue
+			}
+			seen[fk.dedup] = struct{}{}
+			if _, err := rtxn.Get(fk.spo); err == badger.ErrKeyNotFound {
+				insertCount++
+			} else if err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("failed to check existing facts: %w", err)
+	}
+
 	if err := batch.Flush(); err != nil {
 		return fmt.Errorf("failed to flush batch: %w", err)
 	}
 
 	// Count AFTER successful flush to avoid overcounting on failure.
-	m.numFacts.Add(uint64(len(facts)))
+	m.numFacts.Add(insertCount)
 
-	m.persistStatsIfNeeded(uint64(len(facts)))
+	m.persistStatsIfNeeded(insertCount)
 
 	if m.config.EnableAutoGC {
-		m.factsSinceGC.Add(uint64(len(facts)))
+		m.factsSinceGC.Add(insertCount)
 		m.triggerAutoGC()
 	}
 
@@ -211,7 +234,7 @@ func (m *MEBStore) DeleteFactWithTopic(fact Fact, topicID uint32) (bool, error) 
 		return false, err
 	}
 	if deleted {
-		m.numFacts.Add(^uint64(0))
+		m.decrementFacts(1)
 		m.persistStatsIfNeeded(0)
 	}
 	return deleted, nil
@@ -278,7 +301,7 @@ func (m *MEBStore) DeleteFactsBySubject(subject string) error {
 			return fmt.Errorf("failed to commit delete batch: %w", err)
 		}
 
-		m.numFacts.Add(^uint64(batchSize - 1))
+		m.decrementFacts(uint64(batchSize))
 		totalDeleted += batchSize
 		spoKeys = spoKeys[:0]
 		opsKeys = opsKeys[:0]

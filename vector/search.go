@@ -125,108 +125,125 @@ func (r *VectorRegistry) SearchWithFilter(ctx context.Context, queryVec []float3
 			}
 		}
 
-		r.mu.RLock()
-		numVectors := int(r.totalVectors.Load())
-		hasVectors := numVectors > 0
-		evicted := r.evictedSegments.Load() > 0
-		vectorSize := r.vectorSize
-		hybridCfg := r.hybridCfg
-		fullDim := r.config.FullDim
-		configuredWorkers := r.config.NumWorkers
-		revMap := *r.revMap.Load()
-
-		if !hasVectors || evicted {
-			r.mu.RUnlock()
-			// Cold start or partially evicted mmap: stream from Badger (0x11)
-			r.searchFromBadger(ctx, queryVec, k, filterHash, hybridCfg, fullDim, yield)
+		if r.searchFromMmap(ctx, queryVec, k, filterHash, 0, yield) {
 			return
 		}
-
-		numSegs := len(*r.segments.Load())
-		for sIdx := 0; sIdx < numSegs; sIdx++ {
-			r.TouchSegment(sIdx)
-		}
-
-		slog.Debug("mmap-fast vector search",
-			"vectorCount", numVectors,
-			"k", k,
-		)
-
-		hybridQuery := QuantizeHybrid(queryVec, hybridCfg)
-		queryBlockNorms := ComputeQueryBlockNorms(hybridQuery, fullDim, hybridCfg)
-
-		// Adaptive worker count: scale with CPU cores, cap by vector count
-		numWorkers := configuredWorkers
-		if numWorkers <= 0 {
-			numWorkers = 4
-		}
-		if ncpu := runtime.NumCPU(); ncpu > numWorkers {
-			numWorkers = ncpu
-		}
-		// Each worker should process at least 500 vectors to amortize goroutine overhead
-		if vectorsPerWorker := numVectors / numWorkers; vectorsPerWorker < 500 {
-			numWorkers = numVectors / 500
-			if numWorkers < 1 {
-				numWorkers = 1
-			}
-		}
-
-		vectorsPerWorker := (numVectors + numWorkers - 1) / numWorkers
-
-		resultCh := make(chan []SearchResult, numWorkers)
-		actualWorkers := 0
-
-		for i := 0; i < numWorkers; i++ {
-			startIdx := i * vectorsPerWorker
-			endIdx := startIdx + vectorsPerWorker
-			if endIdx > numVectors {
-				endIdx = numVectors
-			}
-			if startIdx >= endIdx {
-				break
-			}
-
-			select {
-			case <-ctx.Done():
-				r.mu.RUnlock()
-				yield(SearchResult{}, ctx.Err())
-				return
-			default:
-			}
-
-			actualWorkers++
-			go func(start, end int) {
-				defer func() {
-					if r := recover(); r != nil {
-						slog.Error("search worker panicked", "start", start, "end", end, "panic", r)
-						resultCh <- nil
-					}
-				}()
-				topK := scanChunkHybrid(r.slotBytes, hybridQuery, queryBlockNorms, start, end, k, vectorSize, revMap, filterHash, fullDim, hybridCfg)
-				resultCh <- topK
-			}(startIdx, endIdx)
-		}
-
-		allResults := make([]SearchResult, 0, k*actualWorkers)
-		for i := 0; i < actualWorkers; i++ {
-			results := <-resultCh
-			allResults = append(allResults, results...)
-		}
-		close(resultCh)
-
+		// Cold start or partially evicted mmap: stream from Badger (0x11)
+		r.mu.RLock()
+		hybridCfg, fullDim := r.hybridCfg, r.config.FullDim
 		r.mu.RUnlock()
-
-		final := getTopK(allResults, k)
-		for _, sr := range final {
-			if !yield(sr, nil) {
-				return
-			}
-		}
+		r.searchFromBadger(ctx, queryVec, k, filterHash, hybridCfg, fullDim, yield)
 	}
 }
 
+// searchFromMmap runs the parallel in-RAM scan over mmap slots. filterTopic == 0
+// means all topics; otherwise only IDs packed into that topic are scored.
+// It returns false without yielding anything when the mmap cache cannot serve
+// the query (no vectors, or evicted segments), so the caller can fall back to
+// the Badger streaming path.
+func (r *VectorRegistry) searchFromMmap(ctx context.Context, queryVec []float32, k int, filterHash uint8, filterTopic uint32, yield func(SearchResult, error) bool) bool {
+	r.mu.RLock()
+	numVectors := int(r.totalVectors.Load())
+	evicted := r.evictedSegments.Load() > 0
+	vectorSize := r.vectorSize
+	hybridCfg := r.hybridCfg
+	fullDim := r.config.FullDim
+	configuredWorkers := r.config.NumWorkers
+	revMap := *r.revMap.Load()
+
+	if numVectors == 0 || evicted {
+		r.mu.RUnlock()
+		return false
+	}
+
+	numSegs := len(*r.segments.Load())
+	for sIdx := 0; sIdx < numSegs; sIdx++ {
+		r.TouchSegment(sIdx)
+	}
+
+	slog.Debug("mmap-fast vector search",
+		"vectorCount", numVectors,
+		"k", k,
+		"topicID", filterTopic,
+	)
+
+	hybridQuery := QuantizeHybrid(queryVec, hybridCfg)
+	queryBlockNorms := ComputeQueryBlockNorms(hybridQuery, fullDim, hybridCfg)
+
+	// Adaptive worker count: scale with CPU cores, cap by vector count
+	numWorkers := configuredWorkers
+	if numWorkers <= 0 {
+		numWorkers = 4
+	}
+	if ncpu := runtime.NumCPU(); ncpu > numWorkers {
+		numWorkers = ncpu
+	}
+	// Each worker should process at least 500 vectors to amortize goroutine overhead
+	if vectorsPerWorker := numVectors / numWorkers; vectorsPerWorker < 500 {
+		numWorkers = numVectors / 500
+		if numWorkers < 1 {
+			numWorkers = 1
+		}
+	}
+
+	vectorsPerWorker := (numVectors + numWorkers - 1) / numWorkers
+
+	resultCh := make(chan []SearchResult, numWorkers)
+	actualWorkers := 0
+
+	for i := 0; i < numWorkers; i++ {
+		startIdx := i * vectorsPerWorker
+		endIdx := startIdx + vectorsPerWorker
+		if endIdx > numVectors {
+			endIdx = numVectors
+		}
+		if startIdx >= endIdx {
+			break
+		}
+
+		select {
+		case <-ctx.Done():
+			r.mu.RUnlock()
+			yield(SearchResult{}, ctx.Err())
+			return true
+		default:
+		}
+
+		actualWorkers++
+		go func(start, end int) {
+			defer func() {
+				if rec := recover(); rec != nil {
+					slog.Error("search worker panicked", "start", start, "end", end, "panic", rec)
+					resultCh <- nil
+				}
+			}()
+			topK := scanChunkHybrid(r.slotBytes, hybridQuery, queryBlockNorms, start, end, k,
+				vectorSize, revMap, filterHash, filterTopic, fullDim, hybridCfg)
+			resultCh <- topK
+		}(startIdx, endIdx)
+	}
+
+	allResults := make([]SearchResult, 0, k*actualWorkers)
+	for i := 0; i < actualWorkers; i++ {
+		results := <-resultCh
+		allResults = append(allResults, results...)
+	}
+	close(resultCh)
+
+	r.mu.RUnlock()
+
+	final := getTopK(allResults, k)
+	for _, sr := range final {
+		if !yield(sr, nil) {
+			return true
+		}
+	}
+	return true
+}
+
 // SearchInTopic returns an iterator of top-k most similar vectors within a specific topic.
-// Always uses Badger prefix scan — LSM-level filtering is faster than scanning all mmap vectors.
+// Uses the parallel mmap scan when the cache holds all segments; otherwise falls
+// back to a Badger prefix scan over the topic's 0x11 keys.
 func (r *VectorRegistry) SearchInTopic(ctx context.Context, topicID uint32, queryVec []float32, k int) iter.Seq2[SearchResult, error] {
 	return func(yield func(SearchResult, error) bool) {
 		if k <= 0 {
@@ -259,6 +276,12 @@ func (r *VectorRegistry) SearchInTopic(ctx context.Context, topicID uint32, quer
 				}
 				return
 			}
+		}
+
+		// Warm cache: score the mmap slots directly (topic bits in the packed
+		// ID) instead of streaming every topic vector out of the LSM tree.
+		if r.searchFromMmap(ctx, queryVec, k, 0, topicID, yield) {
+			return
 		}
 
 		slog.Debug("Badger-streaming topic-aware vector search started",
@@ -467,10 +490,14 @@ func extractResults(h scoreHeap) []SearchResult {
 }
 
 // scanChunkHybrid scans a chunk of Hybrid vectors using a slot accessor function.
-func scanChunkHybrid(getSlot func(int) []byte, query []byte, queryBlockNorms []float32, startIdx, endIdx, k int, vectorSize int, revMap []uint64, filterHash uint8, fullDim int, hybridCfg *HybridConfig) []SearchResult {
+func scanChunkHybrid(getSlot func(int) []byte, query []byte, queryBlockNorms []float32, startIdx, endIdx, k int, vectorSize int, revMap []uint64, filterHash uint8, filterTopic uint32, fullDim int, hybridCfg *HybridConfig) []SearchResult {
 	h := make(scoreHeap, 0, k)
 
 	for idx := startIdx; idx < endIdx; idx++ {
+		id := revMap[idx]
+		if filterTopic != 0 && keys.UnpackTopicID(id) != filterTopic {
+			continue
+		}
 		slot := getSlot(idx)
 		if len(slot) < vectorSize {
 			continue
@@ -491,12 +518,12 @@ func scanChunkHybrid(getSlot func(int) []byte, query []byte, queryBlockNorms []f
 		}
 
 		if len(h) < k {
-			h = append(h, scoreIndex{score: score, id: revMap[idx]})
+			h = append(h, scoreIndex{score: score, id: id})
 			if len(h) == k {
 				heap.Init(&h)
 			}
 		} else if score > h[0].score {
-			h[0] = scoreIndex{score: score, id: revMap[idx]}
+			h[0] = scoreIndex{score: score, id: id}
 			heap.Fix(&h, 0)
 		}
 	}

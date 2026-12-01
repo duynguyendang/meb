@@ -357,34 +357,26 @@ func DotProductHybridWithPruning(a, b []byte, dim int, cfg *HybridConfig, thresh
 
 	blockSize := cfg.BlockSize
 
-	// Read per-block norms from the database vector into a stack-sized array.
-	// 64 blocks × 4 bytes = 256 bytes fits easily on stack for dim <= 2048.
-	// Beyond that, fall back to heap allocation to avoid out-of-bounds access.
-	var normABuf [64]float32
-	normA := normABuf[:]
-	if numBlocks > 64 {
-		normA = make([]float32, numBlocks)
+	// Build the Cauchy-Schwarz suffix bound in one reverse pass. The per-block
+	// norm of `a` is consumed immediately, so neither a separate forward pass
+	// nor a normA array is needed.
+	// suffixNormSum[b] = Σ_{r>=b} norm(a[r]) * queryBlockNorms[r]
+	blockStride := 12 + cfg.BlockSize
+	if cfg.BitWidth == 4 {
+		blockStride = 12 + cfg.BlockSize/2
 	}
-	for bl := 0; bl < numBlocks; bl++ {
-		blockStride := 12 + cfg.BlockSize
-		if cfg.BitWidth == 4 {
-			blockStride = 12 + cfg.BlockSize/2
-		}
-		off := bl*blockStride + 8 // skip scale(4) + zero(4), read norm(4)
-		if off+4 <= len(a) {
-			normA[bl] = math.Float32frombits(binary.LittleEndian.Uint32(a[off:]))
-		}
-	}
-
-	// Compute suffix sums of normA[r] * queryBlockNorms[r] for Cauchy-Schwarz bound.
-	// suffixNormSum[b] = Σ_{r>=b} normA[r] * queryBlockNorms[r]
 	var suffixNormSumBuf [65]float32
 	suffixNormSum := suffixNormSumBuf[:]
 	if numBlocks > 64 {
 		suffixNormSum = make([]float32, numBlocks+1)
 	}
 	for bl := numBlocks - 1; bl >= 0; bl-- {
-		suffixNormSum[bl] = suffixNormSum[bl+1] + normA[bl]*queryBlockNorms[bl]
+		off := bl*blockStride + 8 // skip scale(4) + zero(4), read norm(4)
+		var normA float32
+		if off+4 <= len(a) {
+			normA = math.Float32frombits(binary.LittleEndian.Uint32(a[off:]))
+		}
+		suffixNormSum[bl] = suffixNormSum[bl+1] + normA*queryBlockNorms[bl]
 	}
 
 	var totalSum float32

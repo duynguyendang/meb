@@ -7,6 +7,7 @@ import (
 	"log/slog"
 
 	"github.com/duynguyendang/meb/dict"
+	"github.com/duynguyendang/meb/keys"
 	"github.com/duynguyendang/meb/query"
 	"github.com/duynguyendang/meb/utils"
 	"github.com/duynguyendang/meb/vector"
@@ -250,7 +251,9 @@ func (b *Builder) buildFilterCandidateSet(ctx context.Context) (map[uint64]struc
 		if err != nil {
 			continue
 		}
-		candidates[id] = struct{}{}
+		// Vector search returns topic-packed IDs; pack the graph candidate the
+		// same way so the set lookup matches.
+		candidates[keys.PackID(b.topicID, keys.UnpackLocalID(id))] = struct{}{}
 	}
 
 	for _, f := range b.filters[1:] {

@@ -148,9 +148,9 @@ func DefaultConfig(dataDir string) *Config {
 
 func SafeServingConfig(dataDir string) *Config {
 	return &Config{
-		DataDir:          dataDir,
-		DictDir:          filepath.Join(dataDir, "dict"),
-		InMemory:         false,
+		DataDir:  dataDir,
+		DictDir:  filepath.Join(dataDir, "dict"),
+		InMemory: false,
 		// BlockCacheSize must be non-zero: Badger panics when compression is
 		// enabled without a block cache. 32MB keeps the serving footprint small.
 		BlockCacheSize:   32 << 20,
@@ -184,12 +184,12 @@ func ReadOnlyConfig(dataDir string) *Config {
 // ingest data.
 func MinimumResourceConfig(dataDir string) *Config {
 	return &Config{
-		DataDir:          dataDir,
-		DictDir:          filepath.Join(dataDir, "dict"),
-		InMemory:         false,
-		BlockCacheSize:   0,
-		IndexCacheSize:   0,
-		LRUCacheSize:     10000,
+		DataDir:        dataDir,
+		DictDir:        filepath.Join(dataDir, "dict"),
+		InMemory:       false,
+		BlockCacheSize: 0,
+		IndexCacheSize: 0,
+		LRUCacheSize:   10000,
 		// Compression requires a block cache in Badger; since this profile runs
 		// with caches disabled, compression must stay off (leanest RAM/CPU at
 		// the cost of a larger on-disk footprint).
@@ -212,6 +212,16 @@ func buildBadgerOptions(cfg *Config) badger.Options {
 	if cfg.InMemory {
 		opts = badger.DefaultOptions("")
 		opts.InMemory = true
+		// Keep Badger's defaults here: shrinking them also shrinks the maximum
+		// transaction size (ErrTxnTooBig on large AddFactBatch calls). Callers
+		// that need a smaller footprint can set MemTableSize/NumMemtables
+		// explicitly — the memory-baseline test does exactly that.
+		if cfg.MemTableSize > 0 {
+			opts.MemTableSize = cfg.MemTableSize
+		}
+		if cfg.NumMemtables > 0 {
+			opts.NumMemtables = cfg.NumMemtables
+		}
 		return opts
 	}
 

@@ -87,7 +87,7 @@ func (m *MEBStore) Update(fn func(*StoreTxn) error) error {
 	if st.factDelta > 0 {
 		m.numFacts.Add(uint64(st.factDelta))
 	} else if st.factDelta < 0 {
-		m.numFacts.Add(^uint64(-st.factDelta - 1))
+		m.decrementFacts(uint64(-st.factDelta))
 	}
 
 	// Apply post-commit side effects (mmap cache updates, dict cache finalization, etc.)
@@ -122,6 +122,29 @@ func (t *StoreTxn) AddFact(fact Fact) error {
 	return t.AddFactBatch([]Fact{fact})
 }
 
+// dictCacheEntry is a string↔ID pair finalised only after the owning
+// transaction commits (see cacheIDsPostCommit).
+type dictCacheEntry struct {
+	s  string
+	id uint64
+}
+
+// cacheIDsPostCommit registers a single hook that warms the dictionary caches
+// with IDs resolved inside this transaction. Doing it post-commit is required:
+// the InTxn lookup paths deliberately do not cache pending writes.
+func (t *StoreTxn) cacheIDsPostCommit(entries []dictCacheEntry) {
+	enc, ok := t.store.dict.(*dict.Encoder)
+	if !ok || len(entries) == 0 {
+		return
+	}
+	t.addPostCommit(func() error {
+		for _, e := range entries {
+			enc.CacheID(e.s, e.id)
+		}
+		return nil
+	})
+}
+
 // AddFactBatch adds multiple facts within the transaction.
 // Uses the store's current topicID.
 // Durability is provided by BadgerDB SyncWrites: true (no WAL needed for txn path).
@@ -129,16 +152,24 @@ func (t *StoreTxn) AddFactBatch(facts []Fact) error {
 	if t.store.config.ReadOnly {
 		return fmt.Errorf("cannot add facts in read-only mode")
 	}
-	added, err := t.store.addFactBatchInTxnCounted(t.txn, facts, t.store.topicID.Load())
+	var cache []dictCacheEntry
+	added, err := t.store.addFactBatchInTxnCounted(t.txn, facts, t.store.topicID.Load(), &cache)
 	t.factDelta += int64(added)
+	if err == nil {
+		t.cacheIDsPostCommit(cache)
+	}
 	return err
 }
 
 // AddFactBatchWithTopic adds multiple facts within the transaction using a specific topicID.
 // Durability is provided by BadgerDB SyncWrites: true (no WAL needed for txn path).
 func (t *StoreTxn) AddFactBatchWithTopic(facts []Fact, topicID uint32) error {
-	added, err := t.store.addFactBatchInTxnCounted(t.txn, facts, topicID)
+	var cache []dictCacheEntry
+	added, err := t.store.addFactBatchInTxnCounted(t.txn, facts, topicID, &cache)
 	t.factDelta += int64(added)
+	if err == nil {
+		t.cacheIDsPostCommit(cache)
+	}
 	return err
 }
 
@@ -162,29 +193,40 @@ func (t *StoreTxn) GetContent(id uint64) ([]byte, error) {
 
 // AddVector adds a vector within the transaction.
 // The Badger write is done in-txn; the mmap cache update is deferred to post-commit.
+// The vector is stored under a topic-packed key using the store's current topic.
 func (t *StoreTxn) AddVector(id uint64, vec []float32) error {
-	if err := t.store.addVectorInTxn(t.txn, id, vec); err != nil {
+	return t.AddVectorWithTopic(t.store.topicID.Load(), id, vec)
+}
+
+// AddVectorWithTopic adds a vector under an explicit topic. Use this when the
+// surrounding operation targets a topic other than the store's current one
+// (e.g. AddDocumentWithTopic), so the vector key and the metadata facts agree.
+func (t *StoreTxn) AddVectorWithTopic(topicID uint32, id uint64, vec []float32) error {
+	if err := t.store.addVectorInTxnWithTopic(t.txn, topicID, id, vec, 0); err != nil {
 		return err
 	}
 	st := t.store
 	v := make([]float32, len(vec))
 	copy(v, vec)
+	packedID := keys.PackID(topicID, keys.UnpackLocalID(id))
 	t.addPostCommit(func() error {
-		return st.vectors.AddToMmapCache(id, v, 0)
+		return st.vectors.AddToMmapCache(packedID, v, 0)
 	})
 	return nil
 }
 
 // AddVectorWithHash adds a vector with a semantic hash within the transaction.
 func (t *StoreTxn) AddVectorWithHash(id uint64, vec []float32, semanticHash uint8) error {
-	if err := t.store.addVectorInTxnWithHash(t.txn, id, vec, semanticHash); err != nil {
+	topicID := t.store.topicID.Load()
+	if err := t.store.addVectorInTxnWithTopic(t.txn, topicID, id, vec, semanticHash); err != nil {
 		return err
 	}
 	st := t.store
 	v := make([]float32, len(vec))
 	copy(v, vec)
+	packedID := keys.PackID(topicID, keys.UnpackLocalID(id))
 	t.addPostCommit(func() error {
-		return st.vectors.AddToMmapCache(id, v, semanticHash)
+		return st.vectors.AddToMmapCache(packedID, v, semanticHash)
 	})
 	return nil
 }
@@ -192,10 +234,11 @@ func (t *StoreTxn) AddVectorWithHash(id uint64, vec []float32, semanticHash uint
 // DeleteVector deletes a vector within the transaction.
 // In-memory registry mutation is deferred to post-commit.
 func (t *StoreTxn) DeleteVector(id uint64) bool {
-	hasVec := t.store.deleteVectorInTxnDiskOnly(t.txn, id)
+	packedID := keys.PackID(t.store.topicID.Load(), keys.UnpackLocalID(id))
+	hasVec := t.store.deleteVectorInTxnDiskOnly(t.txn, packedID)
 	if hasVec {
 		st := t.store
-		vid := id
+		vid := packedID
 		t.addPostCommit(func() error { st.vectors.Delete(vid); return nil })
 	}
 	return hasVec
@@ -203,12 +246,26 @@ func (t *StoreTxn) DeleteVector(id uint64) bool {
 
 // HasVector checks if a vector exists within the transaction.
 func (t *StoreTxn) HasVector(id uint64) bool {
-	return t.store.vectors.HasVector(id)
+	return t.store.vectors.HasVector(keys.PackID(t.store.topicID.Load(), keys.UnpackLocalID(id)))
 }
 
 // GetOrCreateID gets or creates a dictionary ID for the given string within the transaction.
+// The in-memory cache is populated only after the transaction commits, so a
+// rollback cannot leave a dangling string→ID mapping behind.
 func (t *StoreTxn) GetOrCreateID(s string) (uint64, error) {
-	return t.store.dictGetOrCreateIDInTxn(t.txn, s)
+	id, err := t.store.dictGetOrCreateIDInTxn(t.txn, s)
+	if err != nil {
+		return 0, err
+	}
+	enc, ok := t.store.dict.(*dict.Encoder)
+	if ok {
+		key := s
+		t.addPostCommit(func() error {
+			enc.CacheID(key, id)
+			return nil
+		})
+	}
+	return id, nil
 }
 
 // GetID gets a dictionary ID for the given string within the transaction.
@@ -248,19 +305,20 @@ func (t *StoreTxn) deleteDocumentInTxnDeferred(docKey string, topicID uint32) er
 		return fmt.Errorf("failed to delete content key: %w", err)
 	}
 
-	// Delete vector from BadgerDB (defer in-memory delete)
-	vecKey := keys.EncodeVectorFullKey(id)
+	// Delete vector from BadgerDB (defer in-memory delete).
+	// Vector keys are topic-packed, matching addVectorInTxnWithTopic.
+	packedID := keys.PackID(topicID, keys.UnpackLocalID(id))
+	vecKey := keys.EncodeVectorFullKey(packedID)
 	if err := t.txn.Delete(vecKey); err != nil {
 		return fmt.Errorf("failed to delete vector key: %w", err)
 	}
-	if t.store.vectors.HasVector(id) {
+	if t.store.vectors.HasVector(packedID) {
 		st := t.store
-		vid := id
+		vid := packedID
 		t.addPostCommit(func() error { st.vectors.Delete(vid); return nil })
 	}
 
 	// Delete metadata facts
-	packedID := keys.PackID(topicID, keys.UnpackLocalID(id))
 	metadataPrefix := keys.EncodeTripleSPOPrefix(packedID, 0, 0)
 
 	it := t.txn.NewIterator(badger.DefaultIteratorOptions)
@@ -532,14 +590,15 @@ func (m *MEBStore) scanImplWithTxn(txn *badger.Txn, opts *scanOptions) iterSeq2F
 type iterSeq2FactError = func(yield func(Fact, error) bool)
 
 func (m *MEBStore) addFactBatchInTxn(txn *badger.Txn, facts []Fact, topicID uint32) error {
-	_, err := m.addFactBatchInTxnCounted(txn, facts, topicID)
+	_, err := m.addFactBatchInTxnCounted(txn, facts, topicID, nil)
 	return err
 }
 
 // addFactBatchInTxnCounted writes facts into the given transaction and returns the
 // count of successfully inserted facts. The caller is responsible for updating the
-// store's numFacts counter.
-func (m *MEBStore) addFactBatchInTxnCounted(txn *badger.Txn, facts []Fact, topicID uint32) (int, error) {
+// store's numFacts counter. When cache is non-nil, resolved string↔ID pairs are
+// collected so the caller can finalise them in a post-commit hook.
+func (m *MEBStore) addFactBatchInTxnCounted(txn *badger.Txn, facts []Fact, topicID uint32, cache *[]dictCacheEntry) (int, error) {
 	if err := validateFacts(facts); err != nil {
 		return 0, fmt.Errorf("batch validation failed: %w", err)
 	}
@@ -575,12 +634,25 @@ func (m *MEBStore) addFactBatchInTxnCounted(txn *badger.Txn, facts []Fact, topic
 		}
 	}
 
-	ids, err := m.dict.GetIDs(uniqueStrings)
-	if err != nil {
-		return 0, fmt.Errorf("failed to encode strings: %w", err)
+	// Resolve IDs inside the caller's transaction so we get read-your-writes
+	// semantics: a string created earlier in this same transaction (e.g. the
+	// document key) must map to the same ID here. Using the bulk GetIDs path
+	// would open a separate transaction that cannot see uncommitted writes and
+	// would mint a second ID for the same string.
+	ids := make([]uint64, len(uniqueStrings))
+	for i, s := range uniqueStrings {
+		id, err := m.dictGetOrCreateIDInTxn(txn, s)
+		if err != nil {
+			return 0, fmt.Errorf("failed to encode string %q: %w", s, err)
+		}
+		ids[i] = id
+		if cache != nil {
+			*cache = append(*cache, dictCacheEntry{s: s, id: id})
+		}
 	}
 
 	var insertCount int
+	var err error
 	for i, fact := range facts {
 		sID := ids[factStringRefs[i][0].index]
 		pID := ids[factStringRefs[i][1].index]
@@ -725,10 +797,20 @@ func (m *MEBStore) getContentInTxn(txn *badger.Txn, id uint64) ([]byte, error) {
 }
 
 func (m *MEBStore) addVectorInTxn(txn *badger.Txn, id uint64, vec []float32) error {
-	return m.addVectorInTxnWithHash(txn, id, vec, 0)
+	return m.addVectorInTxnWithTopic(txn, m.topicID.Load(), id, vec, 0)
 }
 
 func (m *MEBStore) addVectorInTxnWithHash(txn *badger.Txn, id uint64, vec []float32, semanticHash uint8) error {
+	return m.addVectorInTxnWithTopic(txn, m.topicID.Load(), id, vec, semanticHash)
+}
+
+// addVectorInTxnWithTopic writes a vector under a topic-packed key.
+//
+// Every 0x11 key is topic-packed (keys.PackID(topicID, localID)) so that
+// SearchInTopic can use an LSM prefix scan. Callers pass a raw dictionary ID;
+// the topic is applied here. This is the single rule that keeps the vector ID
+// space aligned with the triple ID space.
+func (m *MEBStore) addVectorInTxnWithTopic(txn *badger.Txn, topicID uint32, id uint64, vec []float32, semanticHash uint8) error {
 	if len(vec) != m.vectors.FullDim() {
 		return fmt.Errorf("invalid vector dimension: expected %d, got %d", m.vectors.FullDim(), len(vec))
 	}
@@ -741,7 +823,7 @@ func (m *MEBStore) addVectorInTxnWithHash(txn *badger.Txn, id uint64, vec []floa
 	valueBuf[0] = semanticHash
 	copy(valueBuf[1:], hybridData)
 
-	vecKey := keys.EncodeVectorFullKey(id)
+	vecKey := keys.EncodeVectorFullKey(keys.PackID(topicID, keys.UnpackLocalID(id)))
 	return txn.Set(vecKey, valueBuf)
 }
 

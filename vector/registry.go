@@ -169,8 +169,10 @@ func NewRegistry(db *badger.DB, cfg *Config) *VectorRegistry {
 		topicStates:       make(map[uint32]*topicIndexState),
 		revMap: func() *atomic.Pointer[[]uint64] {
 			p := &atomic.Pointer[[]uint64]{}
-			// Pre-allocate to VectorCapacity to avoid O(n²) copies during bulk load
-			rev := make([]uint64, 0, cfg.VectorCapacity)
+			// Grow geometrically from InitialCapacity (appendRevMap doubles).
+			// Pre-allocating to VectorCapacity (25M) reserved 200 MB of backing
+			// array at open, blowing the documented memory budget.
+			rev := make([]uint64, 0, cfg.InitialCapacity)
 			p.Store(&rev)
 			return p
 		}(),
@@ -181,7 +183,8 @@ func NewRegistry(db *badger.DB, cfg *Config) *VectorRegistry {
 		}(),
 		cellsPtr: func() *atomic.Pointer[[]atomic.Pointer[slotData]] {
 			p := &atomic.Pointer[[]atomic.Pointer[slotData]]{}
-			cells := make([]atomic.Pointer[slotData], 0, cfg.VectorCapacity)
+			// Same reasoning as revMap: start small, grow on demand.
+			cells := make([]atomic.Pointer[slotData], 0, cfg.InitialCapacity)
 			p.Store(&cells)
 			return p
 		}(),

@@ -2,11 +2,12 @@ package meb_test
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"math/rand"
 	"os"
-	"time"
 	"testing"
+	"time"
 
 	"github.com/duynguyendang/meb"
 	"github.com/duynguyendang/meb/store"
@@ -312,4 +313,71 @@ func BenchmarkDeleteFactsBySubject(b *testing.B) {
 			b.Fatalf("DeleteFactsBySubject failed: %v", err)
 		}
 	}
+}
+
+// BenchmarkScanFull_100K reports the per-fact cost of a full scan with the
+// dictionary cache sized to hold the whole corpus. The 1M/1s SLA corresponds
+// to a budget of 1000 ns/fact; this benchmark is the scaled-down proxy.
+func BenchmarkScanFull_100K(b *testing.B) {
+	// The 1M SLA assumes the dictionary cache can hold the corpus. 200k
+	// entries covers the 107k distinct strings in this 100k-fact fixture.
+	cfg := store.DefaultConfig("")
+	cfg.InMemory = true
+	cfg.SegmentDir = b.TempDir()
+	cfg.LRUCacheSize = 200_000
+	s, err := meb.NewMEBStore(cfg)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { s.Close() })
+	const n = 100_000
+	facts := make([]meb.Fact, n)
+	for i := range facts {
+		facts[i] = meb.NewFact(fmt.Sprintf("subj:%06d", i), "rel:edge", fmt.Sprintf("obj:%06d", i%7000))
+	}
+	for off := 0; off < n; off += 5000 {
+		if err := s.AddFactBatch(facts[off : off+5000]); err != nil {
+			b.Fatalf("AddFactBatch failed: %v", err)
+		}
+	}
+
+	b.ResetTimer()
+	b.ReportAllocs()
+	total := 0
+	for i := 0; i < b.N; i++ {
+		for range s.Scan("", "", "") {
+			total++
+		}
+	}
+	b.StopTimer()
+	if total == 0 {
+		b.Fatal("expected results")
+	}
+	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(total), "ns/fact")
+}
+
+// BenchmarkScanFull_100K_ColdDict documents the cost when the dictionary cache
+// is much smaller than the corpus (10k LRU vs 107k strings).
+func BenchmarkScanFull_100K_ColdDict(b *testing.B) {
+	s := setupBenchStore(b, 1536)
+	const n = 100_000
+	facts := make([]meb.Fact, n)
+	for i := range facts {
+		facts[i] = meb.NewFact(fmt.Sprintf("subj:%06d", i), "rel:edge", fmt.Sprintf("obj:%06d", i%7000))
+	}
+	for off := 0; off < n; off += 5000 {
+		if err := s.AddFactBatch(facts[off : off+5000]); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ResetTimer()
+	b.ReportAllocs()
+	total := 0
+	for i := 0; i < b.N; i++ {
+		for range s.Scan("", "", "") {
+			total++
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(total), "ns/fact")
 }
